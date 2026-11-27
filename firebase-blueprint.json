@@ -1,0 +1,234 @@
+{
+  "entities": {
+    "Room": {
+      "title": "Room",
+      "description": "Shared workplace room state holding shared suppliers with per-department product catalogs, isolated per-department order lists (negozio, laboratorio, cucina), role permissions, intermediate privileges, closing inventory catalog/counts, and bounded non-PII team member summaries.",
+      "type": "object",
+      "properties": {
+        "roomCode": {
+          "type": "string",
+          "description": "Normalized room code identifier (uppercase alphanumeric + hyphen).",
+          "minLength": 2,
+          "maxLength": 24,
+          "pattern": "^[A-Z0-9-]+$"
+        },
+        "adminEmail": {
+          "type": "string",
+          "format": "email",
+          "description": "Root authorized admin email address (francescosigona91@gmail.com).",
+          "maxLength": 120
+        },
+        "suppliers": {
+          "type": "array",
+          "description": "Shared supplier catalog with weekly delivery days and distinct productsByDepartment maps for negozio, laboratorio, and cucina."
+        },
+        "ordersByDepartment": {
+          "type": "object",
+          "description": "Isolated active order maps keyed strictly by department: negozio, laboratorio, cucina."
+        },
+        "ordersBySupplier": {
+          "type": "object",
+          "description": "Optional legacy unified order map kept only for seamless backwards migration."
+        },
+        "extraSuppliersByDay": {
+          "type": "object",
+          "description": "Map of weekday keys (mon..sun) to extra supplierId arrays."
+        },
+        "permissionsByRole": {
+          "type": "object",
+          "description": "Map of access levels (base, intermedio, admin, plus legacy aliases) to allowed app section lists."
+        },
+        "intermediatePrivileges": {
+          "type": "array",
+          "description": "Default granular special privileges granted to Utente Intermedio accounts."
+        },
+        "accessRequests": {
+          "type": "array",
+          "description": "Section/list access requests submitted by approved members."
+        },
+        "closingCatalog": {
+          "type": "array",
+          "description": "Configured closing inventory items."
+        },
+        "closingCounts": {
+          "type": "object",
+          "description": "Map of closing itemId to latest count and verification status."
+        },
+        "memberSummaries": {
+          "type": "object",
+          "description": "Bounded non-PII roster summary keyed by uid (uid, name, role, status, allowedLists, canAccessOrders, customPrivileges, updatedAtMs) without user emails."
+        },
+        "schemaVersion": {
+          "type": "integer",
+          "description": "Room schema migration version (e.g. 2 for v1.9.0 defaults)."
+        },
+        "paneState": {
+          "type": "object",
+          "description": "Shared Pane section inventory including linked Baguette congelate counter and standalone Pane pappa al pomodoro / Altro pane."
+        },
+        "orderLocks": {
+          "type": "object",
+          "description": "Active editor ownership map keyed by department__supplierId for cross-user confirmation prompts."
+        },
+        "managementLocks": {
+          "type": "object",
+          "description": "Per-tab mutual-exclusion edit locks for Gestione tabs (products, suppliers, closing, permissions) preventing simultaneous edits between Admin and Utente Intermedio."
+        },
+        "adminMessages": {
+          "type": "array",
+          "description": "7-day auto-expiring Admin notification inbox logging confirmed cross-user order list edits."
+        },
+        "labProduction": {
+          "type": "array",
+          "description": "Daily Laboratorio production inventory entries (Prodotto oggi) retained for at least 30 days and available for Gastronomia withdrawals."
+        },
+        "gastronomiaPickLogs": {
+          "type": "array",
+          "description": "Live withdrawal log entries recording Negozio and Cucina pickups from Laboratorio inventory, retained for at least 30 days."
+        },
+        "departmentStock": {
+          "type": "object",
+          "description": "Per-department stock lists keyed by negozio (magazzino) and cucina (dispensa), tracking picked pieces, editable available pieces, and sold count."
+        },
+        "soldLogs": {
+          "type": "array",
+          "description": "Chronological log of reductions made in Negozio magazzino or Cucina dispensa availability, counted in Admin Venduto (retained 30 days)."
+        },
+        "updatedAt": {
+          "type": "string",
+          "format": "date-time",
+          "description": "Server timestamp of latest update."
+        }
+      },
+      "required": [
+        "roomCode",
+        "adminEmail",
+        "suppliers",
+        "ordersByDepartment",
+        "extraSuppliersByDay",
+        "permissionsByRole",
+        "intermediatePrivileges",
+        "accessRequests",
+        "closingCatalog",
+        "closingCounts",
+        "memberSummaries",
+        "updatedAt"
+      ]
+    },
+    "RoomMember": {
+      "title": "RoomMember",
+      "description": "Persistent user registration, access level (base, intermedio, admin), allowed department lists, per-user permissions, approval status, and verified email stored by Firebase UID inside a room.",
+      "type": "object",
+      "properties": {
+        "uid": {
+          "type": "string",
+          "description": "Firebase Auth UID of the member.",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "roomCode": {
+          "type": "string",
+          "description": "Parent room code.",
+          "minLength": 2,
+          "maxLength": 24,
+          "pattern": "^[A-Z0-9-]+$"
+        },
+        "email": {
+          "type": "string",
+          "format": "email",
+          "description": "Verified user email (PII, accessible only to owner and Root Admin).",
+          "maxLength": 120
+        },
+        "name": {
+          "type": "string",
+          "description": "Display name shown in connected users and roster.",
+          "minLength": 1,
+          "maxLength": 40
+        },
+        "role": {
+          "type": "string",
+          "enum": ["base", "intermedio", "admin"],
+          "description": "Assigned user level (base, intermedio, admin)."
+        },
+        "status": {
+          "type": "string",
+          "enum": ["pending", "approved", "rejected", "expelled"],
+          "description": "Approval lifecycle status managed by Admin or authorized manager."
+        },
+        "allowedLists": {
+          "type": "array",
+          "description": "Department order lists this user is allowed to access (subset of negozio, laboratorio, cucina)."
+        },
+        "canAccessOrders": {
+          "type": "boolean",
+          "description": "Whether this user can compile and edit orders in their assigned department lists."
+        },
+        "customPrivileges": {
+          "type": "array",
+          "description": "Optional per-user special privileges override for Utente Intermedio."
+        },
+        "createdAt": {
+          "type": "string",
+          "format": "date-time",
+          "description": "Server timestamp when user registered."
+        },
+        "updatedAt": {
+          "type": "string",
+          "format": "date-time",
+          "description": "Server timestamp of latest profile or status change."
+        }
+      },
+      "required": [
+        "uid",
+        "roomCode",
+        "email",
+        "name",
+        "role",
+        "status",
+        "allowedLists",
+        "canAccessOrders",
+        "createdAt",
+        "updatedAt"
+      ]
+    },
+    "RoomPresence": {
+      "title": "RoomPresence",
+      "description": "Lightweight active-user presence map keyed by client session ID (no email PII).",
+      "type": "object",
+      "properties": {
+        "roomCode": {
+          "type": "string",
+          "description": "Parent room code.",
+          "minLength": 2,
+          "maxLength": 24,
+          "pattern": "^[A-Z0-9-]+$"
+        },
+        "users": {
+          "type": "object",
+          "description": "Map of currently active client tabs."
+        },
+        "updatedAt": {
+          "type": "string",
+          "format": "date-time",
+          "description": "Server timestamp of latest presence update."
+        }
+      },
+      "required": ["roomCode", "users", "updatedAt"]
+    }
+  },
+  "firestore": {
+    "/rooms/{roomId}": {
+      "schema": { "$ref": "#/entities/Room" },
+      "description": "Main room operational state document (shared suppliers, separate negozio/laboratorio/cucina catalogs and orders, permissions, non-PII member summaries)."
+    },
+    "/rooms/{roomId}/members/{memberId}": {
+      "schema": { "$ref": "#/entities/RoomMember" },
+      "description": "Authoritative per-user registration, level (base/intermedio/admin), per-user multi-list permissions, status, and verified email (PII isolated)."
+    },
+    "/rooms/{roomId}/meta/presence": {
+      "schema": { "$ref": "#/entities/RoomPresence" },
+      "description": "Single-document live active users roster without email PII."
+    }
+  }
+}

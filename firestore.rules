@@ -1,0 +1,894 @@
+rules_version = '2';
+
+service cloud.firestore {
+  match /databases/{database}/documents {
+    // =========================================================================
+    // 1. Global Safety Net (Default Deny — Pillar 1)
+    // =========================================================================
+    match /{document=**} {
+      allow read, write: if false;
+    }
+
+    // Startup connectivity check document (contains no user or business data)
+    match /test/connection {
+      allow get: if true;
+      allow list, write: if false;
+    }
+
+    // =========================================================================
+    // 2. Global Hardened Primitives & Identity Helpers (Pillars 3 & 4)
+    // =========================================================================
+    function incoming() {
+      return request.resource.data;
+    }
+
+    function existing() {
+      return resource.data;
+    }
+
+    function isValidId(id) {
+      return id is string
+        && id.size() >= 1
+        && id.size() <= 128
+        && id.matches('^[a-zA-Z0-9_\\-]+$');
+    }
+
+    function isValidRoomCode(id) {
+      return id is string
+        && id.size() >= 2
+        && id.size() <= 24
+        && id.matches('^[A-Z0-9-]+$');
+    }
+
+    function isSignedIn() {
+      return request.auth != null;
+    }
+
+    function isVerifiedUser() {
+      return isSignedIn()
+        && request.auth.token.email_verified == true
+        && request.auth.token.email is string
+        && request.auth.token.email.size() >= 3
+        && request.auth.token.email.size() <= 120;
+    }
+
+    function isRootAdmin() {
+      return isVerifiedUser()
+        && (
+          request.auth.token.email == 'francescosigona91@gmail.com'
+          || request.auth.token.email.lower() == 'francescosigona91@gmail.com'
+        );
+    }
+
+    function isOwner(uid) {
+      return isVerifiedUser() && request.auth.uid == uid;
+    }
+
+    // =========================================================================
+    // 3. Relational Membership & RBAC Helpers
+    // =========================================================================
+    function memberPath(roomId, uid) {
+      return /databases/$(database)/documents/rooms/$(roomId)/members/$(uid);
+    }
+
+    function roomPath(roomId) {
+      return /databases/$(database)/documents/rooms/$(roomId);
+    }
+
+    function currentMemberData(roomId) {
+      return get(memberPath(roomId, request.auth.uid)).data;
+    }
+
+    function isApprovedMember(roomId) {
+      return isVerifiedUser()
+        && exists(memberPath(roomId, request.auth.uid))
+        && ('status' in currentMemberData(roomId))
+        && currentMemberData(roomId).status == 'approved';
+    }
+
+    function isApprovedRoomAdmin(roomId) {
+      return isRootAdmin()
+        || (
+          isApprovedMember(roomId)
+          && ('role' in currentMemberData(roomId))
+          && currentMemberData(roomId).role == 'admin'
+        );
+    }
+
+    function memberAllowsOrdersFlag(m) {
+      return !('canAccessOrders' in m) || m.canAccessOrders == true;
+    }
+
+    function memberAllowsDepartment(m, dept) {
+      return m.role == 'admin'
+        || ('allowedLists' in m && m.allowedLists is list && dept in m.allowedLists)
+        || m.role == dept;
+    }
+
+    function onlyAllowedDepartmentsChanged(m) {
+      let prevByDept = ('ordersByDepartment' in existing() && existing().ordersByDepartment is map)
+        ? existing().ordersByDepartment
+        : { 'negozio': {}, 'laboratorio': {}, 'cucina': {} };
+      let diffKeys = incoming().ordersByDepartment.diff(prevByDept).affectedKeys();
+      return (!('negozio' in diffKeys) || memberAllowsDepartment(m, 'negozio'))
+        && (!('laboratorio' in diffKeys) || memberAllowsDepartment(m, 'laboratorio'))
+        && (!('cucina' in diffKeys) || memberAllowsDepartment(m, 'cucina'));
+    }
+
+    function onlyAllowedDepartmentStockChanged(m) {
+      let nextStock = ('departmentStock' in incoming() && incoming().departmentStock is map)
+        ? incoming().departmentStock
+        : { 'negozio': [], 'cucina': [] };
+      let prevStock = ('departmentStock' in existing() && existing().departmentStock is map)
+        ? existing().departmentStock
+        : { 'negozio': [], 'cucina': [] };
+      let diffKeys = nextStock.diff(prevStock).affectedKeys();
+      return (!('negozio' in diffKeys) || memberAllowsDepartment(m, 'negozio'))
+        && (!('cucina' in diffKeys) || memberAllowsDepartment(m, 'cucina'));
+    }
+
+    // Resolves Utente Intermedio privileges safely from either:
+    //  1) explicit per-user customPrivileges list on /members/{uid}, or
+    //  2) room-level intermediatePrivileges (plus legacy v1 migration defaults).
+    function memberHasIntermedioPrivilege(m, roomData, priv) {
+      let hasRoomPrivs = ('intermediatePrivileges' in roomData) && (roomData.intermediatePrivileges is list);
+      let hasRolePermsMap = ('permissionsByRole' in roomData) && (roomData.permissionsByRole is map);
+      return m.role == 'intermedio'
+        && (
+          (('customPrivileges' in m) && (m.customPrivileges is list) && (priv in m.customPrivileges))
+          || (
+            !('customPrivileges' in m && m.customPrivileges is list)
+            && (
+              (hasRoomPrivs && (priv in roomData.intermediatePrivileges))
+              || (
+                (priv in [
+                  'orders_edit',
+                  'orders_clear',
+                  'manage_products',
+                  'manage_suppliers_calendar',
+                  'manage_closing_catalog'
+                ])
+                && (!('schemaVersion' in roomData) || roomData.schemaVersion < 2)
+                && (!hasRoomPrivs || roomData.intermediatePrivileges.size() <= 1)
+              )
+              || (
+                priv == 'orders_edit'
+                && hasRolePermsMap
+                && ('intermedio' in roomData.permissionsByRole)
+                && (roomData.permissionsByRole.intermedio is list)
+                && ('orders' in roomData.permissionsByRole.intermedio)
+              )
+            )
+          )
+        );
+    }
+
+    function isApprovedIntermedio(roomId) {
+      return isApprovedMember(roomId)
+        && ('role' in currentMemberData(roomId))
+        && currentMemberData(roomId).role == 'intermedio';
+    }
+
+    function hasIntermedioRoomPrivilege(roomId, roomData, priv) {
+      return isApprovedMember(roomId)
+        && memberHasIntermedioPrivilege(currentMemberData(roomId), roomData, priv);
+    }
+
+    function isApprovedIntermedioManager(roomId) {
+      return isApprovedMember(roomId)
+        && exists(roomPath(roomId))
+        && memberHasIntermedioPrivilege(currentMemberData(roomId), get(roomPath(roomId)).data, 'manage_members');
+    }
+
+    function isApprovedIntermedioAccessManager(roomId) {
+      return isApprovedMember(roomId)
+        && exists(roomPath(roomId))
+        && memberHasIntermedioPrivilege(currentMemberData(roomId), get(roomPath(roomId)).data, 'manage_access');
+    }
+
+    function canMemberEditOrders(roomId, roomData) {
+      let m = currentMemberData(roomId);
+      let hasRolePerms = ('permissionsByRole' in roomData) && (roomData.permissionsByRole is map);
+      return m.role == 'admin'
+        || (
+          memberAllowsOrdersFlag(m)
+          && onlyAllowedDepartmentsChanged(m)
+          && (
+            memberHasIntermedioPrivilege(m, roomData, 'orders_edit')
+            || memberHasIntermedioPrivilege(m, roomData, 'orders_clear')
+            || (
+              m.role == 'base'
+              && (
+                !hasRolePerms
+                || !('base' in roomData.permissionsByRole)
+                || (roomData.permissionsByRole.base is list && 'orders' in roomData.permissionsByRole.base)
+              )
+            )
+            || (
+              m.role in ['laboratorio', 'negozio', 'cucina']
+              && hasRolePerms
+              && (m.role in roomData.permissionsByRole)
+              && (roomData.permissionsByRole[m.role] is list)
+              && ('orders' in roomData.permissionsByRole[m.role])
+            )
+          )
+        );
+    }
+
+    // =========================================================================
+    // 4. Symmetric Per-Tab Management Lock Helpers (Gestione Mutual Exclusion)
+    // =========================================================================
+    function isValidManagementLockEntry(lock) {
+      return lock is map
+        && lock.keys().hasAll([
+          'tab',
+          'holderUid',
+          'holderClientId',
+          'holderName',
+          'holderRole',
+          'acquiredAtMs',
+          'expiresAtMs',
+          'updatedAt'
+        ])
+        && lock.keys().hasOnly([
+          'tab',
+          'holderUid',
+          'holderClientId',
+          'holderName',
+          'holderRole',
+          'acquiredAtMs',
+          'expiresAtMs',
+          'updatedAt'
+        ])
+        && lock.tab in ['products', 'suppliers', 'closing', 'permissions']
+        && isValidId(lock.holderUid)
+        && lock.holderClientId is string
+        && lock.holderClientId.size() >= 3
+        && lock.holderClientId.size() <= 80
+        && lock.holderName is string
+        && lock.holderName.size() >= 1
+        && lock.holderName.size() <= 40
+        && lock.holderRole in ['base', 'intermedio', 'admin']
+        && (lock.acquiredAtMs is int || lock.acquiredAtMs is float)
+        && (lock.expiresAtMs is int || lock.expiresAtMs is float)
+        && lock.updatedAt is string
+        && lock.updatedAt.size() >= 8
+        && lock.updatedAt.size() <= 40;
+    }
+
+    function hasNoForeignManagementLock(roomData, tabKey) {
+      return !('managementLocks' in roomData)
+        || !(roomData.managementLocks is map)
+        || !(tabKey in roomData.managementLocks)
+        || !(roomData.managementLocks[tabKey] is map)
+        || !('holderUid' in roomData.managementLocks[tabKey])
+        || roomData.managementLocks[tabKey].holderUid == request.auth.uid
+        || !('expiresAtMs' in roomData.managementLocks[tabKey])
+        || !(roomData.managementLocks[tabKey].expiresAtMs is int || roomData.managementLocks[tabKey].expiresAtMs is float)
+        || roomData.managementLocks[tabKey].expiresAtMs <= request.time.toMillis();
+    }
+
+    function isExpiredOrMalformedManagementLock(roomData, tabKey) {
+      return ('managementLocks' in roomData)
+        && (roomData.managementLocks is map)
+        && (tabKey in roomData.managementLocks)
+        && (
+          !isValidManagementLockEntry(roomData.managementLocks[tabKey])
+          || roomData.managementLocks[tabKey].expiresAtMs <= request.time.toMillis()
+        );
+    }
+
+    function hasNoForeignRoomManagementLock(roomId, tabKey) {
+      return exists(roomPath(roomId))
+        && hasNoForeignManagementLock(get(roomPath(roomId)).data, tabKey);
+    }
+
+    function canManageManagementTab(roomId, roomData, tabKey) {
+      return isApprovedRoomAdmin(roomId)
+        || isApprovedIntermedio(roomId)
+        || (tabKey == 'products' && hasIntermedioRoomPrivilege(roomId, roomData, 'manage_products'))
+        || (tabKey == 'suppliers' && hasIntermedioRoomPrivilege(roomId, roomData, 'manage_suppliers_calendar'))
+        || (tabKey == 'closing' && hasIntermedioRoomPrivilege(roomId, roomData, 'manage_closing_catalog'))
+        || (
+          tabKey == 'permissions'
+          && (
+            hasIntermedioRoomPrivilege(roomId, roomData, 'manage_access')
+            || hasIntermedioRoomPrivilege(roomId, roomData, 'manage_members')
+          )
+        );
+    }
+
+    function isValidManagementLockChangeForTab(roomId, roomData, nextLocks, prevLocks, tabKey) {
+      let hadPrev = tabKey in prevLocks;
+      let hasNext = tabKey in nextLocks;
+      let unchanged = (!hadPrev && !hasNext) || (hadPrev && hasNext && prevLocks[tabKey] == nextLocks[tabKey]);
+      let canReplaceExisting = !hadPrev || hasNoForeignManagementLock(roomData, tabKey);
+      let validAcquireOrRefresh = hasNext
+        && nextLocks[tabKey].tab == tabKey
+        && nextLocks[tabKey].holderUid == request.auth.uid
+        && canManageManagementTab(roomId, roomData, tabKey)
+        && canReplaceExisting;
+      let validRelease = !hasNext
+        && hadPrev
+        && canManageManagementTab(roomId, roomData, tabKey)
+        && hasNoForeignManagementLock(roomData, tabKey);
+      let validExpiredCleanup = !hasNext
+        && hadPrev
+        && (isRootAdmin() || isApprovedMember(roomId))
+        && isExpiredOrMalformedManagementLock(roomData, tabKey);
+      return unchanged || validAcquireOrRefresh || validRelease || validExpiredCleanup;
+    }
+
+    function canUpdateManagementLocks(roomId) {
+      let prevLocks = ('managementLocks' in existing() && existing().managementLocks is map)
+        ? existing().managementLocks
+        : {};
+      return ('managementLocks' in incoming())
+        && incoming().managementLocks is map
+        && (isRootAdmin() || isApprovedMember(roomId))
+        && isValidManagementLockChangeForTab(roomId, existing(), incoming().managementLocks, prevLocks, 'products')
+        && isValidManagementLockChangeForTab(roomId, existing(), incoming().managementLocks, prevLocks, 'suppliers')
+        && isValidManagementLockChangeForTab(roomId, existing(), incoming().managementLocks, prevLocks, 'closing')
+        && isValidManagementLockChangeForTab(roomId, existing(), incoming().managementLocks, prevLocks, 'permissions');
+    }
+
+    function adminUpdateRespectsManagementLocks(roomData) {
+      let diffKeys = incoming().diff(roomData).affectedKeys();
+      return (!('closingCatalog' in diffKeys) || hasNoForeignManagementLock(roomData, 'closing'))
+        && (!('extraSuppliersByDay' in diffKeys) || hasNoForeignManagementLock(roomData, 'suppliers'))
+        && (
+          !('suppliers' in diffKeys)
+          || hasNoForeignManagementLock(roomData, 'products')
+          || hasNoForeignManagementLock(roomData, 'suppliers')
+        )
+        && (
+          !('permissionsByRole' in diffKeys || 'intermediatePrivileges' in diffKeys || 'accessRequests' in diffKeys)
+          || hasNoForeignManagementLock(roomData, 'permissions')
+        );
+    }
+
+    // =========================================================================
+    // 5. Validation Blueprints (Synchronized with firebase-blueprint.json — Pillar 2 & 5)
+    // =========================================================================
+    function isValidRoomData(data, roomId) {
+      return data.keys().hasAll([
+          'roomCode',
+          'adminEmail',
+          'suppliers',
+          'ordersByDepartment',
+          'extraSuppliersByDay',
+          'permissionsByRole',
+          'intermediatePrivileges',
+          'accessRequests',
+          'closingCatalog',
+          'closingCounts',
+          'memberSummaries',
+          'updatedAt'
+        ])
+        && data.keys().hasOnly([
+          'roomCode',
+          'adminEmail',
+          'suppliers',
+          'ordersByDepartment',
+          'ordersBySupplier',
+          'extraSuppliersByDay',
+          'permissionsByRole',
+          'intermediatePrivileges',
+          'accessRequests',
+          'closingCatalog',
+          'closingCounts',
+          'memberSummaries',
+          'schemaVersion',
+          'paneState',
+          'orderLocks',
+          'managementLocks',
+          'adminMessages',
+          'labProduction',
+          'gastronomiaPickLogs',
+          'departmentStock',
+          'soldLogs',
+          'updatedAt'
+        ])
+        && data.roomCode is string
+        && data.roomCode == roomId
+        && isValidRoomCode(data.roomCode)
+        && data.adminEmail is string
+        && data.adminEmail.size() >= 3
+        && data.adminEmail.size() <= 120
+        && data.adminEmail.lower() == 'francescosigona91@gmail.com'
+        && data.suppliers is list
+        && (data.suppliers.size() == 0 || data.suppliers[0] is map)
+        && data.ordersByDepartment is map
+        && data.ordersByDepartment.keys().hasAll(['negozio', 'laboratorio', 'cucina'])
+        && data.ordersByDepartment.keys().hasOnly(['negozio', 'laboratorio', 'cucina'])
+        && (!('ordersBySupplier' in data) || data.ordersBySupplier is map)
+        && data.extraSuppliersByDay is map
+        && data.extraSuppliersByDay.keys().hasAll(['mon', 'tue', 'wed', 'thu', 'fri', 'sat', 'sun'])
+        && data.extraSuppliersByDay.keys().hasOnly(['mon', 'tue', 'wed', 'thu', 'fri', 'sat', 'sun'])
+        && data.permissionsByRole is map
+        && data.permissionsByRole.keys().hasOnly(['base', 'intermedio', 'admin', 'laboratorio', 'negozio', 'cucina'])
+        && data.intermediatePrivileges is list
+        && (data.intermediatePrivileges.size() == 0 || data.intermediatePrivileges[0] is string)
+        && data.accessRequests is list
+        && (data.accessRequests.size() == 0 || data.accessRequests[0] is map)
+        && data.closingCatalog is list
+        && (data.closingCatalog.size() == 0 || data.closingCatalog[0] is map)
+        && data.closingCounts is map
+        && data.memberSummaries is map
+        && (!('schemaVersion' in data) || data.schemaVersion is int)
+        && (!('paneState' in data) || data.paneState is map)
+        && (!('orderLocks' in data) || data.orderLocks is map)
+        && (!('managementLocks' in data) || (
+          data.managementLocks is map
+          && data.managementLocks.keys().hasOnly(['products', 'suppliers', 'closing', 'permissions'])
+          && (!('products' in data.managementLocks) || isValidManagementLockEntry(data.managementLocks.products))
+          && (!('suppliers' in data.managementLocks) || isValidManagementLockEntry(data.managementLocks.suppliers))
+          && (!('closing' in data.managementLocks) || isValidManagementLockEntry(data.managementLocks.closing))
+          && (!('permissions' in data.managementLocks) || isValidManagementLockEntry(data.managementLocks.permissions))
+        ))
+        && (!('adminMessages' in data) || (
+          data.adminMessages is list
+          && (data.adminMessages.size() == 0 || data.adminMessages[0] is map)
+        ))
+        && (!('labProduction' in data) || (
+          data.labProduction is list
+          && (data.labProduction.size() == 0 || data.labProduction[0] is map)
+        ))
+        && (!('gastronomiaPickLogs' in data) || (
+          data.gastronomiaPickLogs is list
+          && (data.gastronomiaPickLogs.size() == 0 || data.gastronomiaPickLogs[0] is map)
+        ))
+        && (!('departmentStock' in data) || (
+          data.departmentStock is map
+          && data.departmentStock.keys().hasAll(['negozio', 'cucina'])
+          && data.departmentStock.keys().hasOnly(['negozio', 'cucina'])
+          && data.departmentStock.negozio is list
+          && (data.departmentStock.negozio.size() == 0 || data.departmentStock.negozio[0] is map)
+          && data.departmentStock.cucina is list
+          && (data.departmentStock.cucina.size() == 0 || data.departmentStock.cucina[0] is map)
+        ))
+        && (!('soldLogs' in data) || (
+          data.soldLogs is list
+          && (data.soldLogs.size() == 0 || data.soldLogs[0] is map)
+        ))
+        && data.updatedAt is timestamp;
+    }
+
+    function isValidMemberData(data, roomId, memberId) {
+      return data.keys().hasAll([
+          'uid',
+          'roomCode',
+          'email',
+          'name',
+          'role',
+          'status',
+          'createdAt',
+          'updatedAt'
+        ])
+        && data.keys().hasOnly([
+          'uid',
+          'roomCode',
+          'email',
+          'name',
+          'role',
+          'status',
+          'allowedLists',
+          'canAccessOrders',
+          'customPrivileges',
+          'createdAt',
+          'updatedAt'
+        ])
+        && data.uid is string
+        && data.uid == memberId
+        && isValidId(data.uid)
+        && data.roomCode is string
+        && data.roomCode == roomId
+        && isValidRoomCode(data.roomCode)
+        && data.email is string
+        && data.email.size() >= 3
+        && data.email.size() <= 120
+        && data.name is string
+        && data.name.size() >= 1
+        && data.name.size() <= 40
+        && data.role in ['base', 'intermedio', 'admin', 'laboratorio', 'negozio', 'cucina']
+        && data.status in ['pending', 'approved', 'rejected', 'expelled']
+        && (!('allowedLists' in data) || (
+          data.allowedLists is list
+          && data.allowedLists.hasOnly(['negozio', 'laboratorio', 'cucina'])
+        ))
+        && (!('canAccessOrders' in data) || data.canAccessOrders is bool)
+        && (!('customPrivileges' in data) || (
+          data.customPrivileges is list
+          && (data.customPrivileges.size() == 0 || data.customPrivileges[0] is string)
+        ))
+        && data.createdAt is timestamp
+        && data.updatedAt is timestamp;
+    }
+
+    function isValidPresenceData(data, roomId) {
+      return data.keys().hasAll(['roomCode', 'users', 'updatedAt'])
+        && data.keys().hasOnly(['roomCode', 'users', 'updatedAt'])
+        && data.roomCode is string
+        && data.roomCode == roomId
+        && isValidRoomCode(data.roomCode)
+        && data.users is map
+        && data.updatedAt is timestamp;
+    }
+
+    // =========================================================================
+    // 6. Collection Rules
+    // =========================================================================
+    match /rooms/{roomId} {
+      allow get: if isValidRoomCode(roomId) && (isRootAdmin() || isApprovedMember(roomId));
+      allow list: if false;
+
+      allow create: if isValidRoomCode(roomId)
+        && isRootAdmin()
+        && isValidRoomData(incoming(), roomId)
+        && incoming().updatedAt == request.time;
+
+      allow update: if isValidRoomCode(roomId)
+        && isVerifiedUser()
+        && isValidRoomData(incoming(), roomId)
+        && (isRootAdmin() || (('roomCode' in existing()) && incoming().roomCode == existing().roomCode))
+        && (isRootAdmin() || (('adminEmail' in existing()) && incoming().adminEmail == existing().adminEmail))
+        && incoming().updatedAt == request.time
+        && (
+          // A. Root Admin full operational access
+          isRootAdmin()
+          // B. Approved promoted Room Admin (respecting active foreign Gestione locks)
+          || (
+            isApprovedRoomAdmin(roomId)
+            && adminUpdateRespectsManagementLocks(existing())
+            && incoming().diff(existing()).affectedKeys().hasOnly([
+              'schemaVersion',
+              'suppliers',
+              'ordersByDepartment',
+              'ordersBySupplier',
+              'extraSuppliersByDay',
+              'permissionsByRole',
+              'intermediatePrivileges',
+              'accessRequests',
+              'closingCatalog',
+              'closingCounts',
+              'paneState',
+              'orderLocks',
+              'managementLocks',
+              'adminMessages',
+              'labProduction',
+              'gastronomiaPickLogs',
+              'departmentStock',
+              'soldLogs',
+              'memberSummaries',
+              'updatedAt'
+            ])
+          )
+          // C. Mutual-exclusion Gestione tab lock acquire / heartbeat / release / expired cleanup
+          || (
+            incoming().diff(existing()).affectedKeys().hasOnly(['managementLocks', 'updatedAt'])
+            && canUpdateManagementLocks(roomId)
+          )
+          // D. Operational order updates scoped to user's allowed department lists
+          || (
+            isApprovedMember(roomId)
+            && canMemberEditOrders(roomId, existing())
+            && incoming().diff(existing()).affectedKeys().hasOnly([
+              'ordersByDepartment',
+              'orderLocks',
+              'extraSuppliersByDay',
+              'adminMessages',
+              'updatedAt'
+            ])
+          )
+          // E. Closing inventory & linked Baguette congelate sync (all approved members)
+          || (
+            isApprovedMember(roomId)
+            && incoming().diff(existing()).affectedKeys().hasOnly(['closingCounts', 'paneState', 'updatedAt'])
+          )
+          // F. Pane standalone edits (all approved members)
+          || (
+            isApprovedMember(roomId)
+            && incoming().diff(existing()).affectedKeys().hasOnly(['paneState', 'updatedAt'])
+          )
+          // G. Laboratorio daily production ("Prodotto oggi")
+          || (
+            isApprovedMember(roomId)
+            && memberAllowsDepartment(currentMemberData(roomId), 'laboratorio')
+            && incoming().diff(existing()).affectedKeys().hasOnly(['labProduction', 'updatedAt'])
+          )
+          // H. Gastronomia withdrawals & live history (scoped to Negozio / Cucina)
+          || (
+            incoming().diff(existing()).affectedKeys().hasOnly(['gastronomiaPickLogs', 'labProduction', 'departmentStock', 'updatedAt'])
+            && isApprovedMember(roomId)
+            && (!('departmentStock' in incoming().diff(existing()).affectedKeys()) || onlyAllowedDepartmentStockChanged(currentMemberData(roomId)))
+            && ('gastronomiaPickLogs' in incoming())
+            && incoming().gastronomiaPickLogs is list
+            && (
+              (
+                incoming().gastronomiaPickLogs.size() > 0
+                && incoming().gastronomiaPickLogs[0] is map
+                && ('targetDepartment' in incoming().gastronomiaPickLogs[0])
+                && incoming().gastronomiaPickLogs[0].targetDepartment in ['negozio', 'cucina']
+                && memberAllowsDepartment(currentMemberData(roomId), incoming().gastronomiaPickLogs[0].targetDepartment)
+              )
+              || (
+                incoming().gastronomiaPickLogs.size() == 0
+                && (
+                  memberAllowsDepartment(currentMemberData(roomId), 'negozio')
+                  || memberAllowsDepartment(currentMemberData(roomId), 'cucina')
+                )
+              )
+            )
+          )
+          // I. Negozio Magazzino / Cucina Dispensa stock edits & Venduto logs
+          || (
+            incoming().diff(existing()).affectedKeys().hasOnly(['departmentStock', 'soldLogs', 'updatedAt'])
+            && isApprovedMember(roomId)
+            && ('departmentStock' in incoming())
+            && onlyAllowedDepartmentStockChanged(currentMemberData(roomId))
+            && (
+              !('soldLogs' in incoming().diff(existing()).affectedKeys())
+              || (
+                ('soldLogs' in incoming())
+                && incoming().soldLogs is list
+                && (
+                  (
+                    incoming().soldLogs.size() > 0
+                    && incoming().soldLogs[0] is map
+                    && ('department' in incoming().soldLogs[0])
+                    && incoming().soldLogs[0].department in ['negozio', 'cucina']
+                    && memberAllowsDepartment(currentMemberData(roomId), incoming().soldLogs[0].department)
+                  )
+                  || (
+                    incoming().soldLogs.size() == 0
+                    && (
+                      memberAllowsDepartment(currentMemberData(roomId), 'negozio')
+                      || memberAllowsDepartment(currentMemberData(roomId), 'cucina')
+                    )
+                  )
+                )
+              )
+            )
+          )
+          // J. Access request submission (all approved members)
+          || (
+            isApprovedMember(roomId)
+            && incoming().diff(existing()).affectedKeys().hasOnly(['accessRequests', 'updatedAt'])
+          )
+          // K0. Unconditional write permissions for approved Utente Intermedio
+          // (Gestione Prodotti, Fornitori, Chiusura, Permessi, and operational room fields;
+          // never blocked by foreign locks, customPrivileges, allowedLists, or canAccessOrders,
+          // while preserving immutable adminEmail/roomCode and admin-only intermediatePrivileges)
+          || (
+            isApprovedIntermedio(roomId)
+            && incoming().diff(existing()).affectedKeys().hasOnly([
+              'schemaVersion',
+              'suppliers',
+              'ordersByDepartment',
+              'ordersBySupplier',
+              'extraSuppliersByDay',
+              'permissionsByRole',
+              'accessRequests',
+              'closingCatalog',
+              'closingCounts',
+              'paneState',
+              'orderLocks',
+              'adminMessages',
+              'labProduction',
+              'gastronomiaPickLogs',
+              'departmentStock',
+              'soldLogs',
+              'memberSummaries',
+              'updatedAt'
+            ])
+          )
+          // K. Delegated Utente Intermedio Gestione -> Prodotti (Negozio, Laboratorio, Cucina catalogs)
+          || (
+            hasIntermedioRoomPrivilege(roomId, existing(), 'manage_products')
+            && incoming().diff(existing()).affectedKeys().hasOnly([
+              'suppliers',
+              'ordersByDepartment',
+              'orderLocks',
+              'schemaVersion',
+              'updatedAt'
+            ])
+          )
+          // L. Delegated Utente Intermedio Gestione -> Fornitori & Calendario
+          || (
+            hasIntermedioRoomPrivilege(roomId, existing(), 'manage_suppliers_calendar')
+            && incoming().diff(existing()).affectedKeys().hasOnly([
+              'suppliers',
+              'ordersByDepartment',
+              'orderLocks',
+              'extraSuppliersByDay',
+              'schemaVersion',
+              'updatedAt'
+            ])
+          )
+          // M. Combined Gestione -> Prodotti + Fornitori save when Intermedio holds BOTH privileges
+          || (
+            hasIntermedioRoomPrivilege(roomId, existing(), 'manage_products')
+            && hasIntermedioRoomPrivilege(roomId, existing(), 'manage_suppliers_calendar')
+            && incoming().diff(existing()).affectedKeys().hasOnly([
+              'suppliers',
+              'ordersByDepartment',
+              'orderLocks',
+              'extraSuppliersByDay',
+              'schemaVersion',
+              'updatedAt'
+            ])
+          )
+          // N. Delegated Utente Intermedio Gestione -> Chiusura catalog
+          || (
+            hasIntermedioRoomPrivilege(roomId, existing(), 'manage_closing_catalog')
+            && incoming().diff(existing()).affectedKeys().hasOnly(['closingCatalog', 'closingCounts', 'updatedAt'])
+          )
+          // O. Delegated Utente Intermedio Gestione -> Permessi / Access Requests
+          || (
+            hasIntermedioRoomPrivilege(roomId, existing(), 'manage_access')
+            && incoming().diff(existing()).affectedKeys().hasOnly(['accessRequests', 'permissionsByRole', 'memberSummaries', 'updatedAt'])
+          )
+          // P. Delegated Utente Intermedio Gestione -> Team member summary sync
+          || (
+            hasIntermedioRoomPrivilege(roomId, existing(), 'manage_members')
+            && incoming().diff(existing()).affectedKeys().hasOnly(['memberSummaries', 'updatedAt'])
+          )
+        );
+
+      allow delete: if isValidRoomCode(roomId) && isRootAdmin();
+
+      // =======================================================================
+      // 6a. Member Profiles & RBAC (PII Isolated — Pillar 6 & Pillar 8)
+      // =======================================================================
+      match /members/{memberId} {
+        allow get: if isValidRoomCode(roomId)
+          && isValidId(memberId)
+          && (isOwner(memberId) || isRootAdmin());
+
+        // Zero DB lookups (get/exists) inside allow list (Pillar 8)
+        allow list: if isValidRoomCode(roomId)
+          && isVerifiedUser()
+          && (isRootAdmin() || resource.data.uid == request.auth.uid);
+
+        allow create: if isValidRoomCode(roomId)
+          && isValidId(memberId)
+          && isVerifiedUser()
+          && isValidMemberData(incoming(), roomId, memberId)
+          && incoming().createdAt == request.time
+          && incoming().updatedAt == request.time
+          && ('allowedLists' in incoming())
+          && ('canAccessOrders' in incoming())
+          && (
+            (
+              isRootAdmin()
+              && isOwner(memberId)
+              && incoming().role == 'admin'
+              && incoming().status == 'approved'
+              && incoming().allowedLists.hasAll(['negozio', 'laboratorio', 'cucina'])
+              && incoming().canAccessOrders == true
+            )
+            || (
+              isOwner(memberId)
+              && incoming().uid == request.auth.uid
+              && incoming().email.lower() == request.auth.token.email.lower()
+              && incoming().status == 'pending'
+              && incoming().role == 'base'
+              && incoming().allowedLists.size() == 1
+              && incoming().canAccessOrders == true
+              && !('customPrivileges' in incoming())
+            )
+          );
+
+        allow update: if isValidRoomCode(roomId)
+          && isValidId(memberId)
+          && isVerifiedUser()
+          && isValidMemberData(incoming(), roomId, memberId)
+          && incoming().uid == existing().uid
+          && incoming().roomCode == existing().roomCode
+          && incoming().email == existing().email
+          && incoming().createdAt == existing().createdAt
+          && incoming().updatedAt == request.time
+          && (
+            (
+              isRootAdmin()
+              && (
+                existing().email.lower() != 'francescosigona91@gmail.com'
+                || (incoming().role == 'admin' && incoming().status == 'approved')
+              )
+              && incoming().diff(existing()).affectedKeys().hasOnly([
+                'role',
+                'status',
+                'name',
+                'allowedLists',
+                'canAccessOrders',
+                'customPrivileges',
+                'updatedAt'
+              ])
+            )
+            || (
+              isApprovedRoomAdmin(roomId)
+              && hasNoForeignRoomManagementLock(roomId, 'permissions')
+              && existing().email.lower() != 'francescosigona91@gmail.com'
+              && (
+                incoming().role in ['base', 'intermedio']
+                || (existing().role in ['negozio', 'laboratorio', 'cucina'] && incoming().role == existing().role)
+              )
+              && incoming().diff(existing()).affectedKeys().hasOnly([
+                'role',
+                'status',
+                'name',
+                'allowedLists',
+                'canAccessOrders',
+                'customPrivileges',
+                'updatedAt'
+              ])
+            )
+            || (
+              isOwner(memberId)
+              && existing().status == 'approved'
+              && incoming().status == existing().status
+              && incoming().role == existing().role
+              && incoming().diff(existing()).affectedKeys().hasOnly(['name', 'updatedAt'])
+            )
+            || (
+              isOwner(memberId)
+              && existing().status in ['pending', 'rejected']
+              && incoming().status == 'pending'
+              && incoming().role == existing().role
+              && incoming().diff(existing()).affectedKeys().hasOnly(['name', 'status', 'updatedAt'])
+            )
+            || (
+              isApprovedIntermedioManager(roomId)
+              && existing().email.lower() != 'francescosigona91@gmail.com'
+              && existing().role != 'admin'
+              && existing().role != 'intermedio'
+              && incoming().role in ['base', 'laboratorio', 'negozio', 'cucina']
+              && incoming().status in ['pending', 'approved', 'rejected', 'expelled']
+              && incoming().diff(existing()).affectedKeys().hasOnly([
+                'role',
+                'status',
+                'allowedLists',
+                'canAccessOrders',
+                'updatedAt'
+              ])
+            )
+            || (
+              isApprovedIntermedioAccessManager(roomId)
+              && existing().email.lower() != 'francescosigona91@gmail.com'
+              && existing().role != 'admin'
+              && existing().role != 'intermedio'
+              && incoming().role == existing().role
+              && incoming().status == existing().status
+              && (!('allowedLists' in existing()) || incoming().allowedLists == existing().allowedLists)
+              && incoming().diff(existing()).affectedKeys().hasOnly([
+                'role',
+                'status',
+                'allowedLists',
+                'canAccessOrders',
+                'updatedAt'
+              ])
+            )
+          );
+
+        allow delete: if isValidRoomCode(roomId)
+          && isValidId(memberId)
+          && existing().email.lower() != 'francescosigona91@gmail.com'
+          && (isRootAdmin() || isApprovedRoomAdmin(roomId));
+      }
+
+      // =======================================================================
+      // 6b. Live Active Users Presence (Non-PII)
+      // =======================================================================
+      match /meta/presence {
+        allow get: if isValidRoomCode(roomId) && (isRootAdmin() || isApprovedMember(roomId));
+        allow list: if false;
+        allow create, update: if isValidRoomCode(roomId)
+          && isVerifiedUser()
+          && (isRootAdmin() || isApprovedMember(roomId))
+          && isValidPresenceData(incoming(), roomId)
+          && incoming().updatedAt == request.time;
+        allow delete: if false;
+      }
+    }
+  }
+}

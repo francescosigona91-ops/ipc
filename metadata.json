@@ -1,0 +1,8 @@
+{
+  "name": "ListaOrdini",
+  "description": "App Android e iOS per fare ordini di prodotti, aggiornare le liste in tempo reale per tutti ed esportarle in testo.",
+  "requestFramePermissions": [],
+  "majorCapabilities": [
+    "MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"
+  ]
+}

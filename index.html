@@ -1,0 +1,113 @@
+<!doctype html>
+<html lang="it">
+  <head>
+    <meta charset="UTF-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1.0, viewport-fit=cover" />
+    <title>Ordini IPC — Ordini Condivisi ed Export Testo</title>
+    <meta name="description" content="App Android e iOS per fare ordini di prodotti, aggiornare le liste in tempo reale per tutti ed esportarle in testo." />
+    <meta property="og:title" content="Ordini IPC — Ordini Condivisi ed Export Testo" />
+    <meta property="og:description" content="App Android e iOS per fare ordini di prodotti, aggiornare le liste in tempo reale per tutti ed esportarle in testo." />
+    <meta property="og:type" content="website" />
+    <meta name="twitter:card" content="summary_large_image" />
+    <meta name="theme-color" content="#0F766E" />
+    <meta name="mobile-web-app-capable" content="yes" />
+    <meta name="apple-mobile-web-app-capable" content="yes" />
+    <meta name="apple-mobile-web-app-status-bar-style" content="default" />
+    <meta name="apple-mobile-web-app-title" content="Ordini IPC" />
+    <link rel="apple-touch-icon" sizes="180x180" href="/apple-touch-icon.png" />
+    <link rel="icon" href="/favicon.ico" sizes="any" />
+    <link rel="icon" type="image/svg+xml" href="/icon.svg" />
+    <link rel="preconnect" href="https://fonts.googleapis.com" />
+    <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
+    <link href="https://fonts.googleapis.com/css2?family=JetBrains+Mono:wght@400;500;600&family=Plus+Jakarta+Sans:wght@400;500;600;700&display=swap" rel="stylesheet" />
+    <script>
+      window.__deferredPWAInstallPrompt = null;
+      window.addEventListener('beforeinstallprompt', function (e) {
+        e.preventDefault();
+        window.__deferredPWAInstallPrompt = e;
+        window.dispatchEvent(new Event('pwa-install-available'));
+      });
+      (function () {
+        var shown = false;
+        function resetCachesAndReload() {
+          var finish = function () {
+            window.location.reload();
+          };
+          var tasks = [];
+          if ('serviceWorker' in navigator && navigator.serviceWorker.getRegistrations) {
+            tasks.push(
+              navigator.serviceWorker.getRegistrations().then(function (regs) {
+                return Promise.all(regs.map(function (r) { return r.unregister(); }));
+              }).catch(function () {})
+            );
+          }
+          if (typeof caches !== 'undefined' && caches.keys) {
+            tasks.push(
+              caches.keys().then(function (names) {
+                return Promise.all(names.map(function (n) { return caches.delete(n); }));
+              }).catch(function () {})
+            );
+          }
+          Promise.all(tasks).then(finish, finish);
+        }
+        function showBootFallback() {
+          if (shown) return;
+          var root = document.getElementById('root');
+          if (!root || root.children.length > 0) return;
+          shown = true;
+          var box = document.createElement('div');
+          box.setAttribute('style', 'min-height:100vh;display:flex;align-items:center;justify-content:center;padding:16px;font-family:-apple-system,system-ui,sans-serif;background:#f8fafc;color:#0f172a;');
+          var card = document.createElement('div');
+          card.setAttribute('style', 'max-width:420px;width:100%;background:#ffffff;border:1px solid #e2e8f0;border-radius:16px;padding:24px;text-align:center;');
+          var h1 = document.createElement('h1');
+          h1.setAttribute('style', 'margin:0 0 8px;font-size:18px;font-weight:700;');
+          h1.textContent = 'Ordini IPC';
+          var p = document.createElement('p');
+          p.setAttribute('style', 'margin:0 0 16px;font-size:14px;color:#475569;line-height:1.5;');
+          p.textContent = 'Caricamento bloccato o cache non allineata nel browser. Premi qui sotto per pulire la cache e ricaricare subito.';
+          var actions = document.createElement('div');
+          actions.setAttribute('style', 'display:flex;flex-direction:column;gap:8px;');
+          var resetBtn = document.createElement('button');
+          resetBtn.type = 'button';
+          resetBtn.setAttribute('style', 'width:100%;padding:12px 18px;border:none;border-radius:12px;background:#0f766e;color:#ffffff;font-size:14px;font-weight:600;cursor:pointer;');
+          resetBtn.textContent = 'Ricarica e pulisci cache';
+          resetBtn.addEventListener('click', resetCachesAndReload);
+          var openBtn = document.createElement('a');
+          openBtn.href = window.location.href;
+          openBtn.target = '_blank';
+          openBtn.rel = 'noopener noreferrer';
+          openBtn.setAttribute('style', 'display:block;padding:10px 16px;border-radius:12px;border:1px solid #cbd5e1;background:#ffffff;color:#0f172a;font-size:13px;font-weight:600;text-decoration:none;');
+          openBtn.textContent = 'Apri in nuova scheda (Safari / Chrome)';
+          actions.appendChild(resetBtn);
+          actions.appendChild(openBtn);
+          card.appendChild(h1);
+          card.appendChild(p);
+          card.appendChild(actions);
+          box.appendChild(card);
+          root.appendChild(box);
+        }
+        window.addEventListener('error', function () {
+          setTimeout(showBootFallback, 400);
+        }, true);
+        window.addEventListener('unhandledrejection', function () {
+          setTimeout(showBootFallback, 400);
+        });
+        window.addEventListener('vite:preloadError', function (event) {
+          if (event && event.preventDefault) event.preventDefault();
+          resetCachesAndReload();
+        });
+        setTimeout(showBootFallback, 6000);
+      })();
+    </script>
+  </head>
+  <body class="bg-slate-50 text-slate-900 dark:bg-slate-950 dark:text-slate-100 antialiased selection:bg-teal-100 selection:text-teal-900 dark:selection:bg-teal-900 dark:selection:text-teal-100">
+    <div id="root"></div>
+    <noscript>
+      <div style="padding:24px;text-align:center;font-family:-apple-system,system-ui,sans-serif;">
+        <strong>Ordini IPC</strong> richiede JavaScript attivo per funzionare.
+      </div>
+    </noscript>
+    <script type="module" src="/src/main.tsx"></script>
+  </body>
+</html>
+
